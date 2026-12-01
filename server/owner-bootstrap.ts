@@ -962,6 +962,132 @@ export async function ensureDemoTotersDefaultInStore(): Promise<boolean> {
   }
 }
 
+const HMO_IMAGES_MIGRATION_KEY = 'migrations/hmo_images_v2';
+
+const HMO_ITEM_IMAGE_OVERRIDES: Record<string, string> = {
+  itm_hmom_019: '/uploads/hmo/item_018.jpg',
+  itm_hmom_022: '/uploads/hmo/item_021.jpg',
+  itm_hmom_028: '/uploads/hmo/item_027.jpg',
+  itm_hmom_030: '/uploads/hmo/item_029.jpg',
+  itm_hmom_032: '/uploads/hmo/item_031.jpg',
+  itm_hmom_049: '/uploads/hmo/item_047.jpg',
+  itm_hmom_052: '/uploads/hmo/item_050.png',
+  itm_hmom_054: '/uploads/hmo/item_056.png',
+  itm_hmom_055: '/uploads/hmo/item_056.png',
+  itm_hmom_056: '/uploads/hmo/item_056.png',
+  itm_hmom_057: '/uploads/hmo/item_056.png',
+  itm_hmom_058: '/uploads/hmo/item_056.png',
+  itm_hmom_059: '/uploads/hmo/item_056.png',
+  itm_hmom_060: '/uploads/hmo/item_056.png',
+  itm_hmom_061: '/uploads/hmo/item_056.png',
+  itm_hmom_062: '/uploads/hmo/item_056.png',
+  itm_hmom_063: '/uploads/hmo/item_063.png',
+  itm_hmom_072: '/uploads/hmo/item_067.jpg',
+  itm_hmom_076: '/uploads/hmo/item_076.jpg',
+  itm_hmom_077: '/uploads/hmo/item_076.jpg',
+  itm_hmom_078: '/uploads/hmo/item_076.jpg',
+  itm_hmom_081: '/uploads/hmo/item_079.jpg',
+  itm_hmom_092: '/uploads/hmo/item_092.webp',
+  itm_hmom_093: '/uploads/hmo/item_092.webp',
+  itm_hmom_094: '/uploads/hmo/item_092.webp',
+  itm_hmom_095: '/uploads/hmo/item_092.webp',
+  itm_hmom_096: '/uploads/hmo/item_092.webp',
+  itm_hmom_097: '/uploads/hmo/item_092.webp',
+  itm_hmom_098: '/uploads/hmo/item_092.webp',
+  itm_hmom_099: '/uploads/hmo/item_092.webp',
+  itm_hmom_100: '/uploads/hmo/item_092.webp',
+  itm_hmom_101: '/uploads/hmo/item_092.webp',
+  itm_hmom_102: '/uploads/hmo/item_092.webp',
+  itm_hmom_103: '/uploads/hmo/item_092.webp',
+  itm_hmom_104: '/uploads/hmo/item_092.webp',
+  itm_hmom_105: '/uploads/hmo/item_092.webp',
+  itm_hmom_106: '/uploads/hmo/item_092.webp',
+  itm_hmom_107: '/uploads/hmo/item_092.webp',
+  itm_hmom_108: '/uploads/hmo/item_092.webp',
+  itm_hmob2_010: '/uploads/hmo/item_063.png',
+  itm_hmob2_022: '/uploads/hmo/item_076.jpg',
+  itm_hmob2_023: '/uploads/hmo/item_076.jpg',
+};
+
+export async function ensureHmoImagesSyncedInStore(): Promise<number> {
+  try {
+    const isDbDriver = getDatabaseAdapter().driver === 'database';
+    const migrationFlag = await getInternalStoreItem(HMO_IMAGES_MIGRATION_KEY, {
+      force: isDbDriver,
+    });
+    if (migrationFlag) {
+      return 0;
+    }
+
+    const [hmoMain, hmoBranch2, itemsRes] = await Promise.all([
+      getInternalStoreItem<Record<string, unknown>>('restaurants/r_hmo_menux', { force: isDbDriver }),
+      getInternalStoreItem<Record<string, unknown>>('restaurants/r_hmo_branch2', { force: isDbDriver }),
+      readPrefixFromStore<Record<string, unknown>>('items/', { force: isDbDriver }).catch(() => ({ items: [] })),
+    ]);
+
+    if (!hmoMain && !hmoBranch2) {
+      return 0;
+    }
+
+    const hmoRids = new Set(['r_hmo_menux', 'r_hmo_branch2']);
+    const putPayload: Record<string, unknown> = {
+      [HMO_IMAGES_MIGRATION_KEY]: { appliedAt: Date.now(), version: 2 },
+    };
+
+    const hmoItems = itemsRes.items
+      .filter((it) => hmoRids.has(String(it.rid || '').trim()))
+      .sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+
+    const mediaByUrl = new Map<string, { id: string; name: string; url: string; createdAt: number }>();
+    const now = Date.now();
+    let updatedCount = 0;
+
+    for (const it of hmoItems) {
+      const id = String(it.id || '').trim();
+      if (!id) continue;
+      const curImg = String(it.img || '').trim();
+      const targetImg = HMO_ITEM_IMAGE_OVERRIDES[id] || curImg;
+      if (targetImg && targetImg !== curImg) {
+        putPayload[`items/${id}`] = { ...it, img: targetImg };
+        updatedCount += 1;
+      }
+      if (targetImg && !mediaByUrl.has(targetImg)) {
+        mediaByUrl.set(targetImg, {
+          id: `media_hmo_${mediaByUrl.size + 1}`,
+          name: String(it.n || 'صورة صنف').trim() || 'صورة صنف',
+          url: targetImg,
+          createdAt: now - mediaByUrl.size,
+        });
+      }
+    }
+
+    const cleanMediaLibrary = Array.from(mediaByUrl.values());
+    if (hmoMain) {
+      putPayload['restaurants/r_hmo_menux'] = {
+        ...hmoMain,
+        mediaLibrary: cleanMediaLibrary,
+      };
+    }
+    if (hmoBranch2) {
+      putPayload['restaurants/r_hmo_branch2'] = {
+        ...hmoBranch2,
+        mediaLibrary: [],
+      };
+    }
+
+    const res = await applyChanges({ put: putPayload, del: [] }, true);
+    if (!isDbDriver || res.persisted) {
+      console.log(
+        `[Bootstrap] Synced Hmo menu images (updatedItems=${updatedCount}, mediaLibrary=${cleanMediaLibrary.length}).`
+      );
+    }
+    return updatedCount;
+  } catch (err) {
+    console.warn('[Bootstrap] ensureHmoImagesSyncedInStore error:', err);
+    return 0;
+  }
+}
+
 export async function ensurePlatformDataPersistedToMysql(options?: {
   forceRead?: boolean;
 }): Promise<{
@@ -973,5 +1099,6 @@ export async function ensurePlatformDataPersistedToMysql(options?: {
   const demoUpdated = await ensureDemoTotersDefaultInStore();
   const owner = await ensurePrimaryPlatformOwnerAccount({ forceRead: options?.forceRead });
   const capBurgerAdminSynced = await ensureCapBurgerAdminAccount({ forceRead: options?.forceRead });
-  return { owner, demoUpdated, capBurgerAdminSynced, hmoSeededCount: 0 };
+  const hmoSeededCount = await ensureHmoImagesSyncedInStore();
+  return { owner, demoUpdated, capBurgerAdminSynced, hmoSeededCount };
 }
